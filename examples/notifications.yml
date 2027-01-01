@@ -1,0 +1,28 @@
+name: Notifications worker
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'workers/notifications/**'
+      - '.github/workflows/notifications.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
+jobs:
+  notifications:
+    uses: elias4044/server-workflows/.github/workflows/deploy.yml@main
+    with:
+      service: notifications
+      context: workers/notifications
+      dockerfile: workers/notifications/Dockerfile
+      mode: ${{ vars.NOTIFICATIONS_DEPLOY == 'true' && 'deploy' || 'publish' }}
+      app_id: ${{ vars.NOTIFICATIONS_APP_ID }}
+      ts_tags: ${{ vars.TS_TAGS }}
+    secrets:
+      DOKPLOY_HOST: ${{ secrets.DOKPLOY_HOST }}
+      DOKPLOY_IP: ${{ secrets.DOKPLOY_IP }}
+      DOKPLOY_API_KEY: ${{ secrets.NOTIFICATIONS_DOKPLOY_KEY }}
+      TS_OAUTH_CLIENT_ID: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+      TS_OAUTH_SECRET: ${{ secrets.TS_OAUTH_SECRET }}
+      DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}

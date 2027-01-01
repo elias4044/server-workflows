@@ -1,0 +1,26 @@
+name: Test reusable workflow
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  worker:
+    uses: ./.github/workflows/deploy.yml
+    with:
+      service: worker
+      context: tests/worker
+      dockerfile: tests/worker/Dockerfile
+      smoke: test -s /revision && test -f /worker
+  shared:
+    uses: ./.github/workflows/deploy.yml
+    with:
+      service: shared
+      dockerfile: tests/shared.Dockerfile
+      target: check
+      smoke: test -s /shared && test -f /worker
+  contracts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: bash tests/contract.sh

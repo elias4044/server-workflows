@@ -1,0 +1,187 @@
+name: Server workload
+on:
+  workflow_call:
+    inputs:
+      service: { type: string, required: true, description: "Unique lowercase service name" }
+      mode: { type: string, default: check, description: "check, publish or deploy" }
+      context: { type: string, default: "." }
+      dockerfile: { type: string, default: Dockerfile, description: "Relative to repository root" }
+      target: { type: string, default: "" }
+      package: { type: string, default: "", description: "GHCR package under the caller's owner" }
+      channel: { type: string, default: main }
+      release_branch: { type: string, default: main }
+      smoke: { type: string, default: "", description: "One-shot shell command inside an isolated image" }
+      app_id: { type: string, default: "" }
+      ts_tags: { type: string, default: "" }
+      health_url: { type: string, default: "", description: "Optional HTTPS endpoint returning status and revision" }
+    secrets:
+      DOKPLOY_HOST: { required: false }
+      DOKPLOY_IP: { required: false }
+      DOKPLOY_API_KEY: { required: false }
+      TS_OAUTH_CLIENT_ID: { required: false }
+      TS_OAUTH_SECRET: { required: false }
+      DISCORD_WEBHOOK_URL: { required: false }
+    outputs:
+      image:
+        description: Published SHA tag
+        value: ${{ jobs.build.outputs.image }}
+      rollout:
+        description: requested or verified
+        value: ${{ jobs.deploy.outputs.rollout }}
+
+concurrency:
+  group: server-${{ inputs.service }}-${{ inputs.mode == 'check' && github.ref || inputs.channel }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+    steps:
+      - name: Validate release policy and image name
+        env:
+          MODE: ${{ inputs.mode }}
+          BRANCH: ${{ inputs.release_branch }}
+          SERVICE: ${{ inputs.service }}
+          PACKAGE: ${{ inputs.package }}
+          CHANNEL: ${{ inputs.channel }}
+          APP: ${{ inputs.app_id }}
+        run: |
+          set -euo pipefail
+          case "$MODE" in
+            check) ;;
+            publish|deploy)
+              [[ "$GITHUB_REF" == "refs/heads/$BRANCH" ]]
+              [[ "$GITHUB_EVENT_NAME" == push || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
+              if [[ "$MODE" == deploy ]]; then : "${APP:?Missing app_id}"; fi ;;
+            *) echo 'Unknown mode'; exit 1 ;;
+          esac
+          [[ "$SERVICE" =~ ^[a-z0-9]+([._-][a-z0-9]+)*$ ]]
+          if [[ -z "$PACKAGE" ]]; then PACKAGE="${GITHUB_REPOSITORY#*/}-$SERVICE"; fi
+          PACKAGE="${PACKAGE,,}"
+          [[ "$PACKAGE" =~ ^[a-z0-9]+([._-][a-z0-9]+)*$ ]]
+          [[ "$CHANNEL" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$PACKAGE" >> "$GITHUB_ENV"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build selected component
+        env:
+          FILE: ${{ inputs.dockerfile }}
+          CONTEXT: ${{ inputs.context }}
+          TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ -n "$TARGET" ]]; then args+=(--target "$TARGET"); fi
+          docker build --file "$FILE" "${args[@]}" --build-arg REVISION="$GITHUB_SHA" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            -t "$IMAGE:$GITHUB_SHA" -- "$CONTEXT"
+      - name: Run offline smoke test
+        if: inputs.smoke != ''
+        env:
+          SMOKE: ${{ inputs.smoke }}
+        run: docker run --rm --network none --entrypoint /bin/sh "$IMAGE:$GITHUB_SHA" -ec "$SMOKE"
+      - name: Push revision then channel
+        id: push
+        if: inputs.mode != 'check'
+        env:
+          TOKEN: ${{ github.token }}
+          CHANNEL: ${{ inputs.channel }}
+        run: |
+          set -euo pipefail
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:$GITHUB_SHA"
+          docker tag "$IMAGE:$GITHUB_SHA" "$IMAGE:$CHANNEL"
+          docker push "$IMAGE:$CHANNEL"
+          echo "image=$IMAGE:$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          echo "Published $IMAGE:$CHANNEL and $IMAGE:$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    needs: build
+    if: inputs.mode == 'deploy' && needs.build.outputs.image != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    permissions: {}
+    outputs:
+      rollout: ${{ steps.request.outputs.rollout }}
+    steps:
+      - name: Connect to private network
+        if: inputs.ts_tags != ''
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: ${{ inputs.ts_tags }}
+          args: --accept-dns=false
+      - name: Request Dokploy application deployment
+        id: request
+        env:
+          HOST: ${{ secrets.DOKPLOY_HOST }}
+          IP: ${{ secrets.DOKPLOY_IP }}
+          KEY: ${{ secrets.DOKPLOY_API_KEY }}
+          APP: ${{ inputs.app_id }}
+          HEALTH: ${{ inputs.health_url }}
+        run: |
+          set -euo pipefail
+          : "${KEY:?Missing DOKPLOY_API_KEY}"
+          [[ "$HOST" =~ ^[A-Za-z0-9.-]+$ ]]
+          [[ -z "$HEALTH" || "$HEALTH" == https://* ]]
+          resolve=()
+          if [[ -n "$IP" ]]; then resolve+=(--resolve "$HOST:443:$IP"); fi
+          code=$(curl -sS --max-time 60 "${resolve[@]}" -o "$RUNNER_TEMP/response" -w '%{http_code}' \
+            -H "x-api-key: $KEY" -H 'Content-Type: application/json' \
+            --data "$(jq -cn --arg id "$APP" '{applicationId:$id}')" \
+            "https://$HOST/api/application.deploy")
+          [[ "$code" == 2?? ]] || { echo "Dokploy returned HTTP $code"; exit 1; }
+          if [[ -z "$HEALTH" ]]; then
+            echo "rollout=requested" >> "$GITHUB_OUTPUT"
+            echo "Deployment requested. Runtime health unverified." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          for i in {1..30}; do
+            if curl -fsS --max-time 5 -G --data-urlencode "probe=$GITHUB_SHA-$i" "$HEALTH" |
+              jq -e --arg sha "$GITHUB_SHA" '.status=="ok" and .revision==$sha' >/dev/null; then
+              echo "rollout=verified" >> "$GITHUB_OUTPUT"
+              echo "Running revision verified." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "Revision not observed"; exit 1
+
+  notify:
+    needs: [build, deploy]
+    if: >-
+      ${{ !cancelled() && inputs.mode == 'deploy' &&
+          github.ref == format('refs/heads/{0}', inputs.release_branch) &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    continue-on-error: true
+    permissions: {}
+    steps:
+      - name: Report result to Discord when configured
+        env:
+          WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          SERVICE: ${{ inputs.service }}
+          BUILD: ${{ needs.build.result }}
+          DEPLOY: ${{ needs.deploy.result }}
+          RESULT: ${{ needs.deploy.outputs.rollout }}
+        run: |
+          set -euo pipefail
+          [[ -n "$WEBHOOK" ]] || exit 0
+          color=15680580
+          if [[ "$BUILD" != success ]]; then state='Build or publish failed'
+          elif [[ "$DEPLOY" != success ]]; then state='Deployment or verification failed'
+          elif [[ "$RESULT" == verified ]]; then state='Revision verified'; color=2278750
+          else state='Deployment requested · health unverified'; color=3447003; fi
+          link="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          jq -cn --arg title "$SERVICE · $state" --arg url "$link" --argjson color "$color" \
+            --arg text "$GITHUB_REPOSITORY · ${GITHUB_SHA:0:8} · $GITHUB_ACTOR" \
+            '{allowed_mentions:{parse:[]},embeds:[{title:$title,url:$url,description:$text,color:$color}]}' |
+            curl -fsS --max-time 12 -o /dev/null -H 'Content-Type: application/json' --data-binary @- "$WEBHOOK" ||
+            echo "::warning::Discord delivery failed"
