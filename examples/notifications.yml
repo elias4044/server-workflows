@@ -11,7 +11,7 @@ permissions:
   packages: write
 jobs:
   notifications:
-    uses: elias4044/server-workflows/.github/workflows/deploy.yml@main
+    uses: elias4044/server-workflows/.github/workflows/deploy.yml@1d10b6166c22fe722e6228706a5aae32f927454b
     with:
       service: notifications
       context: workers/notifications

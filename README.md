@@ -4,7 +4,7 @@ Build one Docker component from a repository on GitHub Actions. Run a private wo
 
 ## First worker
 
-1. Put a Dockerfile and the worker in `workers/notifications/` in the calling repository. Copy [the caller](examples/notifications.yml) into its `.github/workflows/notifications.yml`. Replace @main with a reviewed full commit SHA before passing secrets. The caller decides when to run. Use a separate test job and `needs` for language-specific tests.
+1. Put a Dockerfile and the worker in `workers/notifications/` in the calling repository. Copy [the caller](examples/notifications.yml) into its `.github/workflows/notifications.yml`. The example pins a full commit SHA. Review that version before passing secrets. The caller decides when to run. Use a separate test job and `needs` for language-specific tests.
 2. Run manually on main with NOTIFICATIONS_DEPLOY unset. The example publishes `ghcr.io/<owner>/<repo>-notifications:main` plus a full commit tag. Check package visibility and grant the server read access.
 3. In Dokploy create a Docker application tracking that exact :main image. Set one replica, no domain and no published ports. Configure runtime credentials and the internal database connection in Dokploy. Keep PostgreSQL and persistent volumes separate from worker releases.
 4. Set caller variable NOTIFICATIONS_APP_ID and the secrets listed in the example. DOKPLOY_HOST is a bare HTTPS hostname. DOKPLOY_IP optionally overrides DNS while preserving TLS. Use an application-scoped key. For private networking set TS_TAGS and both OAuth secrets. Allow the runner to reach only the required control endpoint. Omit Discord to disable messages.
